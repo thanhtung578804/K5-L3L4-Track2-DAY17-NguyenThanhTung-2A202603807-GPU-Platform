@@ -1,0 +1,36 @@
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: vision-inference-queue-scaler
+  namespace: logix-sorting
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: vision-inference
+  pollingInterval: 5
+  cooldownPeriod: 30
+  minReplicaCount: 2
+  maxReplicaCount: 5
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies:
+            - type: Pods
+              value: 2
+              periodSeconds: 10
+        scaleDown:
+          stabilizationWindowSeconds: 30
+          policies:
+            - type: Pods
+              value: 1
+              periodSeconds: 30
+  triggers:
+    - type: redis-streams
+      metadata:
+        address: redis-master.logix-sorting.svc.cluster.local:6379
+        stream: vision-queue
+        consumerGroup: vision-workers
+        pendingEntriesCount: "64"

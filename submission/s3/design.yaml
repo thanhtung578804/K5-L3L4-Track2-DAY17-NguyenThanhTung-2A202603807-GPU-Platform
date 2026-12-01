@@ -1,0 +1,68 @@
+# Section 3 · machine-readable half of your design. The checker recomputes every number here.
+# Your DESIGN file (submission/s3/DESIGN.md) explains WHY.
+app:
+  name: "LogiX-VN Parcel Vision Sorting (100 Stations)"
+  one_line: "Real-time parcel image classification & dynamic routing for 100 sorting stations (100x scale-up from 1-station prototype)."
+load:
+  peak_rps: 3500
+  peak_to_avg: 5
+  slo_p95_ms: 150
+  assumption_why: "1 sorting station has 2 high-speed conveyor belts averaging ~35 parcels/s at peak sale hours (19:00-22:00). Scaling 100x to 100 stations yields 3,500 rps peak (700 rps daily average, peak_to_avg=5). Pneumatic diverter window requires end-to-end p95 <= 150 ms."
+tiers:
+  - name: "ingest-gateway"
+    kind: "Deployment"
+    bound: "io"
+    load_share: 1.0
+    per_replica_rps: 1000
+    target_util: 0.7
+    replicas_peak: 5
+    replicas_min: 2
+    latency_s: 0.015
+    in_flight: 52.5
+    cold_start_s: 5.0
+    scale_signal: "concurrency"
+    gpu: {type: none, per_replica: 0, sharing: none}
+  - name: "vision-inference"
+    kind: "InferenceService"
+    bound: "gpu"
+    load_share: 1.0
+    per_replica_rps: 1200
+    target_util: 0.7
+    replicas_peak: 5
+    replicas_min: 2
+    latency_s: 0.035
+    in_flight: 122.5
+    cold_start_s: 15.0
+    scale_signal: "queue_depth"
+    gpu: {type: "NVIDIA L4", per_replica: 1, sharing: dedicated}
+  - name: "route-postproc"
+    kind: "Deployment"
+    bound: "cpu"
+    load_share: 0.4
+    per_replica_rps: 400
+    target_util: 0.7
+    replicas_peak: 5
+    replicas_min: 2
+    latency_s: 0.020
+    in_flight: 28.0
+    cold_start_s: 6.0
+    scale_signal: "queue_depth"
+    gpu: {type: none, per_replica: 0, sharing: none}
+evidence:
+  from_s1: {X_gpu_img_s: 17388.05, T_cold_s: 0.50}
+  from_s2: {queue_policy_p95_wait_s: 0.0, cpu_policy_p95_wait_s: 114.0}
+cost:
+  gpu_hour_usd: 0.80
+  gpu_hours_per_day_min: 48.0
+  gpu_hours_per_day_peak: 120.0
+  usd_per_1k_requests: 0.0008
+failure_modes:
+  - what: "GPU pod stuck in Running while loading ResNet-18 weights or cuDNN warmup (requests sent to cold pod time out > 150 ms)"
+    detect: "readinessProbe /ready fails + inference_p95_latency_ms > 100 ms or 5xx spike on newly started pod"
+    respond: "Block traffic until /ready passes after GPU warmup batch; keep replicas_min=2 warm pool and alert if pod stays NotReady > 30 s"
+  - what: "Traffic flash-spike at 19:00 sale hour outpaces 15 s GPU cold start, causing queue backlog > 150 ms SLO"
+    detect: "redis_stream_queue_depth > 500 or queue_oldest_message_age_ms > 80 ms"
+    respond: "KEDA scales vision-inference by queue_depth up to 5 replicas; drop non-critical high-res audit logging; route expired (>120 ms) parcels to manual fallback chute"
+  - what: "Skewed depot burst (e.g. HCM hub 45% volume) or bad shard key hot-spotting one route-postproc worker"
+    detect: "max(worker_rps) / mean(worker_rps) > 1.25 or per-pod consumer lag divergence"
+    respond: "Enforce deterministic blake2b(parcel_id) sharding across consumer group (proven 1.03x imbalance in S2) and auto-rebalance partitions"
